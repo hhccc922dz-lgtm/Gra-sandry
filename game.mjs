@@ -3822,7 +3822,7 @@ function horseModel(parent, horse, clothing = defaultEquipment) {
     const neckSkin = mesh(neck, neckGeometry, c, 0, 0, 0, build.barrel, build.neck, 1);
     neckSkin.material = horseCoat(horse, build, 'neck');
     mesh(neck, crestGeometry, m, 0, 0, 0, horse.name === 'Figa' ? 1.33 : 1, build.neck, 1);
-    const neckLocks = horse.name === 'Figa' ? 9 : 6;
+    const neckLocks = horse.name === 'Figa' ? 15 : 11;
     for(let i = 0; i < neckLocks; i++){
         const t = i / neckLocks;
         const strand = oval(neck, i % 3 === 0 ? mixHorseColor(m, 0xe5d3b1, 0.10) : m, 0.053 + 0.09 * t, (0.66 - t * 0.37) * build.neck, -0.49 + t * 0.74, 0.042, 0.13 + (horse.name === 'Figa' ? 0.04 : 0), 0.078);
@@ -3849,6 +3849,8 @@ function horseModel(parent, horse, clothing = defaultEquipment) {
         ear.rotation.z = -side * 0.22;
         mesh(ear, earGeometry, c, 0, 0, 0, 1, 1, 1).rotation.x = -Math.PI / 2;
         oval(ear, mixHorseColor(build.muzzle, 0xc98d78, 0.24), 0, 0.103, -0.022, 0.032, 0.067, 0.012).rotation.x = 0.13;
+        oval(ear, mixHorseColor(c, m, .32), 0, .145, .005, .021, .046, .015);
+        oval(head, mixHorseColor(c, 0xead8b8, .15), side*.144,.145,.035,.019,.018,.048);
         ears.push(ear);
         const nostril = oval(head, mixHorseColor(build.muzzle, 0x2b211f, 0.35), side * 0.101, 0.035, -0.42, 0.025, 0.036, 0.061);
         nostril.rotation.y = side * 0.40;
@@ -3871,6 +3873,10 @@ function horseModel(parent, horse, clothing = defaultEquipment) {
         -1,
         1
     ])mesh(tail, tailGeometry, mixHorseColor(m, side > 0 ? 0xd5c4a0 : 0x211c22, 0.19), 0.063 * side, -0.009, -0.008, 0.40, 0.94, 1.04).rotation.y = side * 0.14;
+    for(let i=0;i<5;i++){
+        const side=(i-2)*.028;
+        mesh(tail, tailGeometry, mixHorseColor(m,i%2?0xc6ac86:0x211c22,.13),side,-.018,.012,.16,.91+i*.018,1.02).rotation.y=side*1.5;
+    }
     const legs = [];
     for (const back of [
         false,
@@ -3892,6 +3898,7 @@ function horseModel(parent, horse, clothing = defaultEquipment) {
         if (sock) oval(knee, 0xe0d5c4, 0, -lower * 0.78, -0.004, 0.060, lower * 0.22, 0.061);
         oval(hoof, sock ? 0xe2d5be : points, 0, 0.058, 0.003, 0.064, 0.085, 0.069).rotation.x = -0.18;
         mesh(hoof, hoofGeometry, sock ? 0x8e7967 : 0x3f3534, 0, 0, -0.025, 1, 1, 1);
+        oval(hoof, 0x77736a, 0,-.037,-.025,.071,.012,.084);
         const leg = {
             hip,
             knee,
@@ -3918,6 +3925,10 @@ function horseModel(parent, horse, clothing = defaultEquipment) {
         mesh(body, flapGeometry, saddle.edge, side * 0.389 * width, 0.107, -0.059, 0.92, saddle.flap / 0.36, 1);
         mesh(body, flapGeometry, saddle.leather, side * 0.403 * width, 0.118, -0.061, 0.93, saddle.flap / 0.38, 0.91);
         beam(body, saddle.edge, v(side * 0.419 * width, 0.36, -0.057), v(side * 0.442 * width, -0.052, 0.051), 0.015);
+        for(let i=0;i<3;i++){
+            const z=-.19+i*.17;
+            beam(body, mixHorseColor(cloth.fill,cloth.edge,.36),v(side*.378*width,.15,z),v(side*.378*width,-.035,z+.10),.004);
+        }
         const stirrup = group(body, side * 0.447 * width, -0.077, 0.052);
         beam(stirrup, 0xb5afa5, v(0, 0.105, 0), v(0, -0.015, -0.065), 0.010);
         beam(stirrup, 0xb5afa5, v(0, 0.105, 0), v(0, -0.015, 0.059), 0.01);
@@ -4234,6 +4245,22 @@ function buildArena(scene) {
         }
         box(barn, 0xb09e82, 0, 0.075, 4.28, 12.4, 0.15, 1.25);
         sign(barn, 'STAJNIA', 0, 3.23, 3.82, 4.1, 0.67);
+        for(const x of [-5.7,-2,2,5.7]){
+            box(barn,0x76513b,x,2.0,3.83,.14,4,.13);
+        }
+        for(const x of [-4,0,4]){
+            for(const dx of [-.30,0,.30])box(barn,0xb7a58b,x+dx,2.03,3.88,.035,.58,.035);
+            beam(barn,0x9b7750,v(x-.70,.22,3.86),v(x+.70,1.19,3.86),.045);
+        }
+        for(const x of [-5,5]){
+            flowerBox(barn,x,4.7,0xb66b62,.95);
+            box(barn,0x493d30,x,2.9,3.93,.19,.32,.22);
+            box(barn,0xe8c58a,x,2.9,4.06,.12,.19,.035);
+        }
+        for(const x of [-3,3]){
+            box(barn,0x4d6358,x,3.35,-3.78,1.6,.8,.08);
+            box(barn,0xc8ae8a,x,3.35,-3.84,.07,.8,.07);
+        }
     }
     for(let i = 0; i < 84; i++){
         let x = random() * 196 - 98, z = random() * 192 - 113;
