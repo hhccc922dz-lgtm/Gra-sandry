@@ -3034,9 +3034,9 @@ const horseBuilds = [
         ]
     }
 ];
-function horseLoft(rings, sides = 22) {
+function horseLoft(rings, sides = 32) {
     const positions = [], normals = [], uv = [];
-    const subdivisions = 3;
+    const subdivisions = 4;
     const rowCount = (rings.length - 1) * subdivisions;
     const sample = (row, column)=>{
         const n = Math.min(rowCount, Math.max(0, row)) / subdivisions;
@@ -3736,8 +3736,8 @@ function horseCoat(horse, build, part) {
     const reused = coatMaterials.get(key);
     if (reused) return reused;
     const canvas = document.createElement('canvas');
-    canvas.width = 128;
-    canvas.height = 96;
+    canvas.width = 384;
+    canvas.height = 288;
     const ctx = canvas.getContext('2d');
     const rng = seeded(107 + horses.indexOf(horse) * 17);
     const bodyColor = [
@@ -3750,14 +3750,14 @@ function horseCoat(horse, build, part) {
         build.muzzle >> 8 & 255,
         build.muzzle & 255
     ];
-    for(let y = 0; y < 96; y++)for(let x = 0; x < 128; x++){
-        const v = 1 - y / 95, u = x / 128;
+    for(let y = 0; y < 288; y++)for(let x = 0; x < 384; x++){
+        const v = 1 - y / 287, u = x / 384;
         const vertical = Math.sin(u * Math.PI * 2);
         const cheek = part === 'head' ? Math.max(0, 1 - v / 0.36) : 0;
-        const grain = (rng() - 0.5) * 10 + Math.sin(x * 0.72 + y * 0.19) * 2;
-        const dapple = horse.name === 'Luna' && part === 'barrel' ? 8 * Math.cos(x * 0.32 + Math.sin(y * 0.39)) * Math.cos(y * 0.39) : 0;
+        const grain = (rng() - 0.5) * 6 + Math.sin(x * 1.7 + y * .21 + Math.sin(y*.045)*3) * 2.4 + Math.sin(u*19+v*12)*2;
+        const dapple = horse.name === 'Luna' && part === 'barrel' ? 9 * Math.cos(x * 0.107 + Math.sin(y * 0.13)) * Math.cos(y * 0.13) : 0;
         const stripe = part === 'head' && v > 0.24 && v < 0.87 && Math.abs(u - 0.25 - Math.sin(v * 17) * 0.003) < build.white * 0.22 * Math.sin((v - 0.24) / 0.63 * Math.PI) * (build.white < 0.12 && v < 0.60 ? 0 : 1);
-        const tint = bodyColor.map((c, i)=>stripe ? 221 - i * 7 + grain : Math.max(0, (c * (1 - cheek) + muzzle[i] * cheek) * (0.90 + 0.12 * vertical) + grain + dapple));
+        const tint = bodyColor.map((c, i)=>stripe ? 221 - i * 7 + grain : Math.max(0, (c * (1 - cheek) + muzzle[i] * cheek) * (0.94 + 0.15 * vertical + .035*Math.cos(v*18+u*7)) + grain + dapple));
         ctx.fillStyle = 'rgb(' + tint.map((c)=>Math.round(c)).join(',') + ')';
         ctx.fillRect(x, y, 1, 1);
     }
@@ -3766,7 +3766,7 @@ function horseCoat(horse, build, part) {
     const material = new T.MeshStandardMaterial({
         color: 0xffffff,
         map,
-        roughness: 0.77
+        roughness: 0.65
     });
     coatMaterials.set(key, material);
     return material;
@@ -3843,6 +3843,8 @@ function horseModel(parent, horse, clothing = defaultEquipment) {
         const eyeLid = oval(head, mixHorseColor(c, 0x241816, 0.38), side * 0.145, 0.093, 0.028, 0.025, 0.033, 0.055);
         eyeLid.rotation.x = -0.18;
         oval(head, darkEye, side * 0.166, 0.094, 0.025, 0.012, 0.024, 0.041);
+        oval(head, 0x171310, side*.176,.094,.024,.004,.016,.026);
+        oval(head, 0xe7d8bd, side*.180,.104,.015,.003,.004,.006);
         oval(head, 0xb9a388, side * 0.177, 0.105, 0.008, 0.0035, 0.0065, 0.007);
         const ear = group(head, side * 0.092, 0.172, 0.195);
         ear.rotation.x = -0.29;
@@ -4167,13 +4169,13 @@ function buildArena(scene) {
     const sand = box(scene, 0xffffff, 0, -0.10, 0, 88, 0.19, 106);
     sand.castShadow = false;
     const canvas = document.createElement('canvas');
-    canvas.width = canvas.height = 256;
+    canvas.width = canvas.height = 512;
     const ctx = canvas.getContext('2d');
     ctx.fillStyle = '#c9ac85';
-    ctx.fillRect(0, 0, 256, 256);
-    for(let i = 0; i < 13000; i++){
+    ctx.fillRect(0, 0, 512, 512);
+    for(let i = 0; i < 42000; i++){
         ctx.fillStyle = random() < 0.5 ? '#e5cbaa55' : '#85694338';
-        ctx.fillRect(random() * 256, random() * 256, 0.6 + random() * 2, 0.4 + random());
+        ctx.fillRect(random() * 512, random() * 512, 0.6 + random() * 2.5, 0.4 + random());
     }
     const tex = new T.CanvasTexture(canvas);
     tex.colorSpace = T.SRGBColorSpace;
@@ -4186,7 +4188,7 @@ function buildArena(scene) {
     plane.rotation.x = -Math.PI / 2;
     plane.receiveShadow = true;
     scene.add(plane);
-    const railColor = 0xbca689;
+    const railColor = 0xc4ad8b;
     for (const x of [
         -44,
         44
@@ -4273,6 +4275,16 @@ function buildArena(scene) {
             0x648853,
             0x839457
         ][j], (j - 1) * 0.9, h * (0.65 + j * 0.11), 0, h * 0.30, h * 0.30, h * 0.27);
+        for(let k=0;k<3;k++){
+            const a=k*2.094+i*.37;
+            oval(tree,[0x466b43,0x719454,0x8a9e60][k],Math.cos(a)*h*.19,h*(.70+k*.045),Math.sin(a)*h*.19,h*.18,h*.19,h*.18);
+        }
+    }
+    const landscapeRng=seeded(912);
+    for(let i=0;i<36;i++){
+        const x=(i%2?1:-1)*(57+landscapeRng()*12), z=-51+landscapeRng()*110;
+        oval(scene,0x52734a,x,.35,z,.65+landscapeRng()*.6,.45,.65);
+        oval(scene,0x6c874f,x+.35,.48,z+.25,.55,.42,.55);
     }
     for(let i = 0; i < 13; i++){
         const hill = oval(scene, [
