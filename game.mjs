@@ -1,6 +1,6 @@
 import { onlineName, beginRank, endRank } from './rank.mjs';
 import * as valley from './cross-country.mjs';
-import { trailGates, trailPath, makeWoodland, hitsTrunk } from './woodland.mjs';
+import { trailGates, trailPath, meadowLoop, makeWoodland, hitsTrunk } from './woodland.mjs';
 
 const T = (() => {
 // Small WebGL renderer used when the Three.js package is unavailable at build time.
@@ -1826,9 +1826,21 @@ class Ride {
     get targetSpeed() {
         const surface = this.realistic && this.course.surface === 'wet' ? 0.97 : 1;
         if (this.course.valley && inShallows(this)) return Math.min(2, speeds[this.gait]);
-        return speeds[this.gait] * this.horse.pace * this.readiness * tempoMultipliers[this.tempo] * surface * (this.collected ? 0.84 : 1);
+        const slopeFactor=this.course.valley?clamp(1-valley.grade(this.x,this.z,this.a)*.72,.78,1.16):1;
+        return slopeFactor * speeds[this.gait] * this.horse.pace * this.readiness * tempoMultipliers[this.tempo] * surface * (this.collected ? 0.84 : 1);
     }
+    backRemaining = 0;
+    backBudget = 1.4;
+    wasBacking = false;
     changeGait(by) {
+        if(by<0 && this.gait===0){
+            if(!this.over && !this.flight && !this.queuedJump && !this.waitingForRebuild && this.speed===0 && !this.backRemaining){
+                this.backRemaining=Math.min(.7,this.backBudget);
+                if(this.backRemaining<.05)this.backRemaining=0;
+            }
+            return;
+        }
+        if(by>0)this.backRemaining=0;
         this.gait = clamp(this.gait + by, 0, 3);
     }
     changeTempo(by) {
@@ -1877,6 +1889,7 @@ class Ride {
         });
     }
     refuse(ob, reason, displaced = false, faultType = 'Odmowa skoku') {
+        this.retryObstacle=ob;
         const previousTrace = this.traces.at(-1);
         if (previousTrace?.at !== this.elapsed || previousTrace.obstacle !== ob) {
             const angle = Math.acos(clamp(Math.cos(this.a - ob.a), -1, 1));
@@ -1941,6 +1954,7 @@ class Ride {
         if (this.next !== ob) this.notice('Powtórz cały szereg od ' + this.next?.num);
     }
     pass(ob, fault, message, reported = false) {
+        this.retryObstacle=ob;
         if (ob.natural && !fault) this.clearedNatural.add(ob.natural);
         this.events.push({
             type: 'pass',
@@ -1985,7 +1999,7 @@ class Ride {
         this.tryJump(false);
     }
     tryJump(fromQueue) {
-        if (this.flight || this.over) return;
+        if (this.flight || this.over || this.backRemaining>0) return;
         const candidates = this.course.obstacles.filter((ob)=>{
             const p = local(this, ob);
             const facing = Math.cos(this.a - ob.a);
@@ -2231,6 +2245,7 @@ class Ride {
                 return;
             }
         }
+        this.wasBacking=this.backRemaining>0;
         const before = {
             x: this.x,
             z: this.z
@@ -2245,7 +2260,7 @@ class Ride {
             const phase = flight.t / flight.duration;
             this.y = jumpShape(phase) * flight.arc;
             this.pitch = Math.sin(phase * Math.PI * 2) * 0.36;
-        } else {
+        } else if(!this.wasBacking) {
             const target = this.targetSpeed;
             this.speed += clamp(target - this.speed, -7 * dt, this.horse.accel * dt);
             const turnRate = this.horse.turn / (1 + this.speed * 0.086);
@@ -2267,15 +2282,30 @@ class Ride {
             } else this.a += steer * turnRate * dt * (this.speed > 0.15 ? 1 : 0.6);
             this.advanceRhythm(dt);
         }
-        const bounds = this.course.valley ? valley.limits : arenaLimits;
-        this.x = clamp(this.x + Math.sin(this.a) * this.speed * dt, -bounds.x, bounds.x);
-        this.z = clamp(this.z - Math.cos(this.a) * this.speed * dt, -bounds.z, bounds.z);
+        const bounds = this.course.trail ? valley.limits : arenaLimits;
+        const distance=this.wasBacking ? -Math.min(this.backRemaining,.55*dt) : this.speed*dt;
+        this.x = clamp(this.x + Math.sin(this.a) * distance, -bounds.x, bounds.x);
+        this.z = clamp(this.z - Math.cos(this.a) * distance, -bounds.z, bounds.z);
         const deepWater = this.course.valley && valley.inRiver(this.x,this.z) && !valley.atFord(this.z);
         if (deepWater || (this.course.trail && hitsTrunk(before.x, before.z, this.x, this.z, this.course.valley ? valleyTrees : woodlandTrees))) {
             this.x = before.x;
             this.z = before.z;
             this.speed = 0;
             this.gait = 0;
+        }
+        if(this.wasBacking){
+            const stopped=this.course.obstacles.some(ob=>{
+                const spec=specFor(ob), p=local(this,ob), old=local(before,ob);
+                const clearance=q=>Math.max(Math.abs(q.side)-spec.width/2-.3,Math.abs(q.along)-spec.depth/2-.72);
+                return clearance(p)<=0 && clearance(p)<clearance(old);
+            });
+            if(stopped){this.x=before.x;this.z=before.z;}
+            const moved=Math.hypot(this.x-before.x,this.z-before.z);
+            this.backBudget=Math.max(0,this.backBudget-moved);
+            this.backRemaining=moved<.00001?0:Math.max(0,this.backRemaining+distance);
+            this.rhythm=(1+this.rhythm-moved/.8)%1;
+            // A backward step cannot cross a scoring line or clear a rail.
+            before.x=this.x;before.z=this.z;
         }
         if (this.blocked) {
             const p = local(this, this.blocked);
@@ -2342,6 +2372,9 @@ class Ride {
             }
         }
         if (this.over) return;
+        if(!this.wasBacking && this.backBudget<1.4){
+            this.backBudget=Math.min(1.4,this.backBudget+Math.hypot(this.x-before.x,this.z-before.z));
+        }
         if (this.stage === 'riding' && this.allowed && this.time > this.allowed * 2) {
             this.eliminate('Przekroczony limit czasu');
             return;
@@ -3806,6 +3839,15 @@ function poseGroundLeg(leg, reach, lift, rise) {
     knee.rotation.x = kneeAngle;
     hoof.rotation.x = -hip.rotation.x - kneeAngle + lift * (leg.back ? -0.5 : 0.8);
 }
+function animateGroundLeg(leg, cycle, contact, gait, strength, rise) {
+    const phase = ((cycle - contact) % 1 + 1) % 1;
+    const planted = gait === 3 ? .47 : gait === 2 ? .54 : .64;
+    const amplitude = strength * (gait === 3 ? .35 : gait === 2 ? .31 : .27);
+    const swing = Math.max(0, (phase - planted) / (1 - planted));
+    const reach = phase <= planted ? amplitude * (2 * phase / planted - 1) : amplitude * Math.cos(Math.PI * swing);
+    const lift = Math.sin(Math.PI * swing) * strength * (gait === 3 ? .26 : gait === 2 ? .21 : .15);
+    poseGroundLeg(leg, reach, lift, rise);
+}
 function parentPoint(node, point) {
     const { x, y, z } = node.rotation;
     const sx = point.x * node.scale.x, sy = point.y * node.scale.y, sz = point.z * node.scale.z;
@@ -4200,7 +4242,7 @@ function dressArena(parent, random) {
 }
 function buildWoodland(scene, countryside = false) {
     const random = seeded(97);
-    const size = countryside ? valley.size : 180;
+    const size = valley.size;
     const floor = document.createElement('canvas');
     floor.width = floor.height = 1024;
     const ctx = floor.getContext('2d');
@@ -4222,9 +4264,29 @@ function buildWoodland(scene, countryside = false) {
         ctx.fillRect(random()*size-size/2, random()*size-size/2, .12+random()*.48, .12);
     }
     if (countryside) valley.paintRiver(ctx);
-    const ground = new T.Mesh(new T.PlaneGeometry(size,size),
+    else {
+        ctx.beginPath();
+        meadowLoop.forEach(([x,z],i)=>i ? ctx.lineTo(x,z) : ctx.moveTo(x,z));
+        ctx.strokeStyle='#93905d';ctx.lineWidth=3.4;ctx.stroke();
+    }
+    let geometry=new T.PlaneGeometry(size,size);
+    if(countryside){
+        geometry=new T.BufferGeometry();
+        const point=(x,z)=>[x,valley.elevation(x,z),z];
+        const normal=([x,,z])=>{
+            const dx=(valley.elevation(x+1,z)-valley.elevation(x-1,z))*.5;
+            const dz=(valley.elevation(x,z+1)-valley.elevation(x,z-1))*.5;
+            const length=Math.hypot(dx,1,dz);return [-dx/length,1/length,-dz/length];
+        };
+        const tri=(points)=>geometry.triangle(points,points.map(normal),points.map(([x,,z])=>[.5+x/size,.5-z/size]));
+        for(let x=-size/2;x<size/2;x+=5)for(let z=-size/2;z<size/2;z+=5){
+            const a=point(x,z),b=point(x+5,z),c=point(x+5,z+5),d=point(x,z+5);
+            tri([a,d,c]);tri([a,c,b]);
+        }
+    }
+    const ground = new T.Mesh(geometry,
         new T.MeshStandardMaterial({ map: new T.CanvasTexture(floor) }));
-    ground.rotation.x = -Math.PI / 2;
+    if(!countryside)ground.rotation.x = -Math.PI / 2;
     scene.add(ground);
     if (countryside) {
         for(let i=0; i<600; i++) {
@@ -4235,21 +4297,22 @@ function buildWoodland(scene, countryside = false) {
                 const t=clamp(((x-ax)*dx+(z-az)*dz)/(dx*dx+dz*dz),0,1);
                 return Math.hypot(x-ax-t*dx,z-az-t*dz)<4;
             })) continue;
-            box(scene,i%3 ? 0xc4a65f : 0xa38e49,x,.22,z,.12,.44,.13);
+            box(scene,i%3 ? 0xc4a65f : 0xa38e49,x,valley.elevation(x,z)+.22,z,.12,.44,.13);
         }
     }
     const pine = new T.CylinderGeometry(0.08,1,1,8);
     for (const {x,z,height:h,radius:r,birch} of (countryside ? valleyTrees : woodlandTrees)) {
-        mesh(scene,tube,birch ? 0xbfb59b : 0x674e39,x,h*.37,z,r,h*.74,r);
+        const base=countryside?valley.elevation(x,z):0;
+        mesh(scene,tube,birch ? 0xbfb59b : 0x674e39,x,base+h*.37,z,r,h*.74,r);
         if (birch) {
             for (let i=0; i<3; i++) {
                 const a=random()*Math.PI*2;
-                oval(scene,i%2 ? 0x75934c : 0x648548,x+Math.cos(a)*.85,h*(.64+i*.12),z+Math.sin(a)*.85,h*.21,h*.23,h*.2);
+                oval(scene,i%2 ? 0x75934c : 0x648548,x+Math.cos(a)*.85,base+h*(.64+i*.12),z+Math.sin(a)*.85,h*.21,h*.23,h*.2);
             }
         } else {
             for (let i=0; i<3; i++) {
                 const spread=h*(.26-i*.048);
-                mesh(scene,pine,i%2 ? 0x456d4d : 0x345c43,x,h*(.52+i*.17),z,spread,h*.46,spread);
+                mesh(scene,pine,i%2 ? 0x456d4d : 0x345c43,x,base+h*(.52+i*.17),z,spread,h*.46,spread);
             }
         }
     }
@@ -4417,10 +4480,10 @@ const obstacleColors = {
 };
 function obstacleAt(parent, ob) {
     const spec = specFor(ob), color = obstacleColors[ob.kind];
-    const root = group(parent, ob.x, 0, ob.z);
+    const root = group(parent, ob.x, ob.natural ? valley.elevation(ob.x,ob.z) : 0, ob.z);
     root.rotation.y = -ob.a;
     if (ob.natural) {
-        if (ob.natural === 'log') {
+        if (ob.terrainKind === 'log') {
             beam(root,0x63492e,v(-spec.width/2,.29,0),v(spec.width/2,.29,0),.29);
             beam(root,0x8a7148,v(-.8,.38,0),v(-1.2,.58,.3),.08);
         } else {
@@ -4648,7 +4711,25 @@ class World {
         this.particles = [];
         this.obstacles.clear();
         this.horse = horseModel(this.track, ride.horse, clothing);
+        this.companion = (ride.previous?.samples?.length && el('ghost').checked || challenge?.title==='Spacer z kucykiem') ? horseModel(this.track, ride.previous ? ride.horse : horses[5], clothing) : null;
+        this.ghostCycle = 0;
+        if(this.companion) {
+            this.companion.root.visible=false;
+            if(ride.previous) sign(this.companion.root,'REKORD',0,3,0,.9,.32);
+        }
         ride.course.checkpoints?.forEach(([x, z], index) => {
+            if(ride.course.valley){
+                const g=valley.gates[index], posts=group(this.track,x,valley.elevation(x,z),z);
+                posts.rotation.y=-g.angle;
+                for(const side of [-1,1]){
+                    const offset=side*3.2;
+                    const base=valley.elevation(x+offset*Math.cos(g.angle),z+offset*Math.sin(g.angle))-posts.position.y;
+                    box(posts,0x684931,offset,base+.7,0,.16,1.4,.16);
+                    box(posts,side<0?0xfff7df:0xcf4633,offset,base+1.28,0,.28,.35,.22);
+                    if(side===1)sign(posts,String(index+1),offset,base+1.75,0,.8,.5);
+                }
+                return;
+            }
             const color = ride.course.trail ? 0x7d542d : 0xe9aa48;
             box(this.track, color, x - 2, 0.8, z, 0.16, 1.6, 0.16);
             box(this.track, color, x + 2, 0.8, z, 0.16, 1.6, 0.16);
@@ -4768,17 +4849,34 @@ class World {
         }
         this.camera.aspect = width / Math.max(1,height);
         this.camera.updateProjectionMatrix();
-        if (ride.realistic) this.phase = ride.rhythm * Math.PI * 2;
-        else this.phase += ride.speed * dt * (ride.gait === 3 ? Math.PI * 2 / ride.strideLength : (ride.gait === 1 ? 3.8 : 2.5) / ride.horse.stride);
-        const strength = Math.min(1, ride.speed / 3);
+        this.phase = ride.rhythm * 2 * Math.PI;
+        const strength = ride.backRemaining>0 ? .65 : Math.min(1, ride.speed / (ride.gait === 1 ? 1.4 : 3));
         const bounce = ride.flight ? 0 : Math.cos(this.phase * 2) * strength * (ride.gait === 3 ? 0.09 : 0.04);
-        model.root.position.set(ride.x, ride.y, ride.z);
-        model.root.visible = cameraMode !== 'walk' && cameraMode !== 'rider';
+        if(this.companion){
+            const escort=challenge?.title==='Spacer z kucykiem';
+            const pose=escort?[0,ride.x-2.6*Math.sin(ride.a)+1.3*Math.cos(ride.a),ride.z+2.6*Math.cos(ride.a)+1.3*Math.sin(ride.a),ride.a]:ride.ghostPose;
+            this.companion.root.visible=!!pose;
+            if(pose){this.companion.root.position.set(pose[1],(ride.course.valley?valley.elevation(pose[1],pose[2]):0)+(pose[5] || 0),pose[2]);this.companion.root.rotation.y=-pose[3];
+                const speed = escort ? ride.speed : (pose[4] || 0);
+                const gait = escort && ride.backRemaining>0 ? 2 : escort ? ride.gait : speed > 5 ? 3 : speed > 2.6 ? 2 : 1;
+                const offsets = legFootfalls(gait,ride.lead);
+                const amplitude = escort && ride.backRemaining>0 ? .65 : Math.min(1,speed / (gait === 1 ? 1.4 : 3));
+                if (!escort) this.ghostCycle = (this.ghostCycle + dt * speed / (gait===1?1.55:gait===2?2.1:3.45)) % 1;
+                const cycle = escort ? ride.rhythm + .18 : this.ghostCycle;
+                this.companion.legs.forEach((leg,i)=>animateGroundLeg(leg,cycle,offsets[i],gait,amplitude,0));}
+        }
+        const altitude=(x,z)=>ride.course.valley?valley.elevation(x,z):0;
+        const baseY=altitude(ride.x,ride.z);
+        model.root.position.set(ride.x, baseY+ride.y, ride.z);
+        const fromSaddle=cameraMode==='rider'||cameraMode==='hooves';
+        model.root.visible = cameraMode !== 'walk';
+        model.neck.visible=model.rider.visible=!fromSaddle;
+        model.reins.forEach(rein=>rein.visible=!fromSaddle);
         model.root.rotation.y = -ride.a;
-        this.shadow?.position.set(ride.x, 0.008, ride.z);
+        this.shadow?.position.set(ride.x, baseY+0.008, ride.z);
         if (this.shadow) this.shadow.rotation.y = -ride.a;
         model.body.position.y = model.standingHeight + bounce;
-        model.body.rotation.x = ride.pitch + Math.sin(this.phase) * strength * 0.025;
+        model.body.rotation.x = (ride.course.valley?Math.atan(valley.grade(ride.x,ride.z,ride.a)):0) + ride.pitch + Math.sin(this.phase) * strength * 0.025;
         model.body.rotation.z = ride.bend * strength * -0.17;
         model.neck.rotation.x = Math.sin(this.phase) * strength * 0.075 + ride.pitch * 0.22 - ride.recovery * 0.08;
         model.neck.rotation.y = -ride.bend * 0.16;
@@ -4799,7 +4897,7 @@ class World {
         });
         model.tail.rotation.z = Math.sin(ride.elapsed * 4.5) * (0.045 + strength * 0.16);
         model.tail.rotation.x = -strength * 0.17 - lift * 0.21;
-        const contacts = legFootfalls(ride.gait, ride.lead);
+        const contacts = legFootfalls(ride.backRemaining>0?2:ride.gait, ride.lead);
         for (const [i, leg] of model.legs.entries()){
             const { hip, knee, hoof, back } = leg;
             const p = ride.flight ? ride.flight.t / ride.flight.duration : 0;
@@ -4811,14 +4909,8 @@ class World {
                 hoof.rotation.x += (back ? -0.32 : 0.46) * tuck;
                 continue;
             }
-            const phase = ((this.phase / (Math.PI * 2) - (contacts[i] ?? 0)) % 1 + 1) % 1;
-            const planted = ride.gait === 3 ? 0.47 : ride.gait === 2 ? 0.54 : 0.64;
-            const amplitude = strength * (ride.gait === 3 ? 0.35 : ride.gait === 2 ? 0.25 : 0.18);
-            const swing = phase <= planted ? 0 : (phase - planted) / (1 - planted);
-            const reach = phase <= planted ? amplitude * (2 * phase / planted - 1) : amplitude * Math.cos(swing * Math.PI);
-            const stepHeight = Math.sin(Math.PI * swing) * strength * (ride.gait === 3 ? 0.26 : ride.gait === 2 ? 0.17 : 0.11);
             const rise = bounce - Math.sin(model.body.rotation.x) * leg.z + Math.sin(model.body.rotation.z) * hip.position.x;
-            poseGroundLeg(leg, reach, stepHeight, rise);
+            animateGroundLeg(leg, this.phase / (2*Math.PI), contacts[i], ride.gait, strength, rise);
             hoof.rotation.x -= model.body.rotation.x;
         }
         for (const [ob, visual] of this.obstacles){
@@ -4847,7 +4939,7 @@ class World {
                 return false;
             }
             const y = particle.wet ? Math.max(0.025, particle.age * 1.6 - 4 * particle.age ** 2) : particle.age * 0.36;
-            particle.mesh.position.set(particle.x, y, particle.z);
+            particle.mesh.position.set(particle.x, altitude(particle.x,particle.z)+y, particle.z);
             const size = 0.10 * Math.max(0.05, 1 - particle.age / 0.44);
             particle.mesh.scale.set(size, size * 0.7, size);
             return true;
@@ -4866,7 +4958,7 @@ class World {
             ][i]);
             if (Math.abs(position.x) > 42 || Math.abs(position.z) > 51) return;
             arrow.visible = true;
-            arrow.position.set(position.x, 0, position.z);
+            arrow.position.set(position.x, altitude(position.x,position.z), position.z);
             arrow.rotation.y = -approach.a;
         });
         const sin = Math.sin(ride.a), cos = Math.cos(ride.a);
@@ -4874,11 +4966,16 @@ class World {
         const distance = (wide ? 12 : 8.5) + (narrow ? 3 : 0);
         const cameraPosition = v(ride.x - sin * distance, (wide ? 7.8 : 4.8) + ride.y * 0.85, ride.z + cos * distance);
         const cameraTarget = v(ride.x + sin * (wide ? 3.5 : 2.7), 1.5 + ride.y * 0.65, ride.z - cos * (wide ? 3.5 : 2.7));
-        if (cameraMode === 'rider') {
+        if (fromSaddle) {
             const eyeHeight = ride.y + model.standingHeight * ride.horse.size + 1.15;
             const bob = Math.sin(this.phase) * strength * 0.045;
             cameraPosition.set(ride.x, eyeHeight + bob, ride.z);
-            cameraTarget.set(ride.x + sin * 12, eyeHeight + ride.pitch * 2 - 0.5, ride.z - cos * 12);
+            cameraTarget.set(ride.x + sin * 12, eyeHeight + ride.pitch * 2 - 1.6, ride.z - cos * 12);
+            if(cameraMode==='hooves'){
+                const side=.58*ride.horse.size;
+                cameraPosition.x+=cos*side;cameraPosition.z+=sin*side;
+                cameraTarget.set(ride.x+sin*.95+cos*side*.5,ride.y+.25,ride.z-cos*.95+sin*side*.5);
+            }
             if (this.shadow) this.shadow.visible = true;
         } else if (cameraMode === 'walk') {
             cameraPosition.set(ride.x, 1.67 + Math.sin(ride.elapsed * 9) * (ride.speed > 0 ? 0.025 : 0), ride.z);
@@ -4891,7 +4988,10 @@ class World {
                 cameraTarget.set(ride.x + sin * 1.5, 1.1 + ride.y * 0.3, ride.z - cos * 1.5);
             }
         }
-        const blend = snap ? 1 : 1 - Math.exp(-dt * 8);
+        cameraPosition.y+=baseY;
+        cameraTarget.y+=fromSaddle?altitude(cameraTarget.x,cameraTarget.z):baseY;
+        cameraPosition.y=Math.max(cameraPosition.y,altitude(cameraPosition.x,cameraPosition.z)+.65);
+        const blend = snap || (fromSaddle && this.lastView!==cameraMode) ? 1 : 1 - Math.exp(-dt * 8);
 
         if (this.takeoff) {
             const ob = ride.next;
@@ -4899,9 +4999,11 @@ class World {
             if (ob && this.takeoff.visible) {
                 const lead = ride.jumpLead(ob);
                 this.takeoff.position.set(ob.x - Math.sin(ob.a) * lead, 0.019, ob.z + Math.cos(ob.a) * lead);
+                this.takeoff.position.y+=altitude(this.takeoff.position.x,this.takeoff.position.z);
                 this.takeoff.rotation.y = -ob.a;
             }
         }
+        this.lastView=cameraMode;
         this.camera.position.lerp(cameraPosition, blend);
         this.target.lerp(cameraTarget, blend);
         this.camera.lookAt(this.target);
@@ -4995,7 +5097,8 @@ const replayFields = [
     'lead',
     'rhythm',
     'recovery',
-    'bend'
+    'bend',
+    'backRemaining'
 ];
 let recording = [], railRecording = [];
 let replayRide = null, replayAt = 0, replayIndex = 0, replayPlaying = false, replaySide = true;
@@ -5005,9 +5108,9 @@ const layouts = courses.map(()=>-1);
 const layoutsKey = 'parkur-sandry-layouts-v2';
 const touchDevice = matchMedia('(pointer:coarse)').matches;
 let wide = false, hintTime = 0, mapClock = 0, phoneHelpTime = 0, showMap = !touchDevice;
-const cameraModes = ['ride','wide','side','rider'];
+const cameraModes = ['ride','wide','side','rider','hooves'];
 let cameraIndex = 0;
-function cycleCamera(){cameraIndex=(cameraIndex+1)%cameraModes.length;wide=cameraModes[cameraIndex]==='wide';const names=['Kamera zza konia','Kamera szeroka','Kamera boczna','Widok jeźdźca'];showNotice(names[cameraIndex],1.4)}
+function cycleCamera(){cameraIndex=(cameraIndex+1)%cameraModes.length;wide=cameraModes[cameraIndex]==='wide';const names=['Kamera zza konia','Kamera szeroka','Kamera boczna','Widok jeźdźca','Z siodła · spojrzenie na kopyta'];showNotice(names[cameraIndex],1.4)}
 const practiceKey = 'parkur-sandry-practice-v2';
 let practice;
 let draft = [], selected = -1, direction = 0, editMode = 'add';
@@ -5039,6 +5142,7 @@ const resultKey = (layout)=>[
         ] : []
     ].join('/');
 const clearControls = ()=>{
+    if(ride)ride.backRemaining=0;
     keys.clear();
     touches.clear();
     touch.querySelectorAll('.held').forEach((button)=>button.classList.remove('held'));
@@ -5202,31 +5306,174 @@ function selectedCourse(layout) {
     const formatted = competitionFormat(course, chosenFormat());
     return chosenFormat() === 'special' ? fitCourse(formatted, horse, surface) : formatted;
 }
-function valleyObstacle(kind, name, num, from, to, fraction) {
-    const [x,z]=valley.route[from], [endX,endZ]=valley.route[to];
-    return {...obstacle(kind,num,x+(endX-x)*fraction,z+(endZ-z)*fraction,Math.atan2(endX-x,z-endZ)),natural:name,height:60};
-}
 const challengeRoutes = {
     valley: {title:'Dolina Wisłoka', points:valley.stops},
     trail: { title: 'Leśna pętla', points: trailGates },
     pony: { title: 'Slalom pony games', points: [[0, 29], [-5, 19], [5, 9], [-5, -1], [5, -11], [-5, -21], [0, -32]] }
 };
+let club=null;
+function weekendInfo() {
+    const date=new Date(new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Warsaw'}).format(new Date())+'T00:00:00Z');
+    const day=date.getUTCDay();
+    date.setUTCDate(date.getUTCDate()-(day+2)%7);
+    return {open:[0,5,6].includes(day),date:date.toISOString().slice(0,10),seed:Math.floor(date.getTime()/604800000)};
+}
+function clubCourse() {
+    if(club.type==='duel'){
+        const obs=club.rows.map(([kind,x,z,a,h],i)=>({...obstacle(kind,String(i+1),x,z,a),height:h}));
+        return {...practiceCourse(obs),title:'Wyzwanie znajomych',surface:club.surface};
+    }
+    return {...makeCourse(0,club.height || 60,club.seed%8,true),surface:'sand',
+        title:club.type==='week'?'Puchar weekendowy · '+club.height+' cm':'Trójbój · skoki'};
+}
+function launchClub(event){
+    const terrain=event.type==='tri' && event.phase===1;
+    el(terrain?'valley-mode':'arena-mode').click();
+    el('training').click();
+    club=event;
+    start();
+}
+function parseDuel(token){
+    if(!token || token.length>7000) return;
+    try{
+        const [rows,surface,sim,horse]=JSON.parse(atob(token));
+        if(!Array.isArray(rows)||!rows.length||rows.length>20||!['sand','wet','indoor'].includes(surface)||
+           typeof sim!=='boolean'||!Number.isInteger(horse)||!horses[horse])return;
+        if(rows.some(r=>!Array.isArray(r)||r.length!==5||!Object.hasOwn(specs,r[0])||!r.slice(1).every(Number.isFinite)||
+            Math.abs(r[1])>=bounds.x||Math.abs(r[2])>=bounds.z||!heights.includes(r[4])))return;
+        return {type:'duel',rows,surface,sim,horse,token};
+    }catch{}
+}
+function clubPanel(result){
+    const retry=el('retry-obstacle');
+    retry.hidden=result || !ride.warmup || !!challenge || !!club || !ride.retryObstacle;
+    el('next-phase').hidden=true;
+    const out=el('club-result');
+    out.hidden=true;
+    if(!result || !club || ride.stage!=='finished')return;
+    const score={time:ride.time,faults:ride.totalPenalties};
+    if(club.type==='tri'){
+        club.scores[club.phase]=score;
+        const sum=club.scores.reduce((a,b)=>({time:a.time+b.time,faults:a.faults+b.faults}),{time:0,faults:0});
+        out.textContent='Próba '+(club.phase+1)+' z 3 · łącznie '+sum.faults+' pkt karnych · '+timeText(sum.time);
+        if(club.phase<2){el('next-phase').hidden=false;el('next-phase').textContent=club.phase===0?'Jedź w teren':'Jedź na parkur';}
+    }else{
+        const key='parkur-club-'+(club.type==='week'?club.date+'-'+club.height:club.token);
+        let best=score;
+        try{
+            const old=JSON.parse(localStorage.getItem(key));
+            if(old && (old.faults<score.faults||old.faults===score.faults&&old.time<score.time))best=old;
+            localStorage.setItem(key,JSON.stringify(best));
+        }catch{}
+        out.textContent=(club.type==='week' && score.faults===0?'Rozeta za czysty przejazd. ':'')+'Twój rekord na tej trasie · '+best.faults+' pkt · '+timeText(best.time);
+    }
+    out.hidden=false;
+}
+function configureClub(){
+    for(const h of [60,90]){
+        const info=weekendInfo(),button=el('week'+h);
+        button.disabled=!info.open;
+        button.onclick=()=>{
+            const w=weekendInfo();if(!w.open)return;
+            launchClub({type:'week',height:h,...w});
+        };
+    }
+    el('club-note').textContent='Od piątku do niedzieli wszyscy jadą ten sam parkur. W trójboju jeden koń przechodzi ujeżdżenie, teren i skoki.';
+    el('three-phase').onclick=()=>launchClub({type:'tri',phase:0,scores:[],seed:0});
+    el('next-phase').onclick=()=>{if(club?.type==='tri' && club.phase<2)launchClub({...club,phase:club.phase+1});};
+    el('retry-obstacle').onclick=()=>{
+        const ob=ride.retryObstacle;
+        if(!ob || !ride.warmup || challenge || club)return;
+        const pos=atDistance(ob,-13);
+        Object.assign(ride,{x:clamp(pos.x,-bounds.x,bounds.x),z:clamp(pos.z,-bounds.z,bounds.z),a:ob.a,gait:0,speed:0,flight:null,y:0,pitch:0,blocked:null,queuedJump:false});
+        ride.dropped.delete(ob);world.rebuild(ob);resume();
+        showNotice('Najedź prosto. '+(ob.kind==='poles'?'Utrzymaj równy kłus.':'Ustal galop przed przeszkodą.'),4);
+    };
+    const packCourse=()=>btoa(JSON.stringify([draft.map(o=>[o.kind,o.x,o.z,o.a,o.height||60]),ground(),drivingSimulation(),horseIndex]));
+    async function playDuel(duel){
+        const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(duel.token)));
+        duel.board='duel-'+Array.from(digest.slice(0,16),x=>x.toString(16).padStart(2,'0')).join('');
+        launchClub(duel);
+    }
+    el('editor-play-duel').onclick=()=>{
+        const duel=parseDuel(packCourse());
+        if(!duel){editorRefresh('Dodaj co najmniej jedną przeszkodę.');return;}
+        closeEditor(false);void playDuel(duel);
+    };
+    el('editor-share').onclick=async()=>{
+        if(!draft.length){editorRefresh('Dodaj co najmniej jedną przeszkodę.');return;}
+        const token=packCourse();
+        const url=new URL('https://parkursandry.github.io/');url.searchParams.set('wyzwanie',token);
+        const input=el('duel-url');input.hidden=false;input.value=url.href;input.select();
+        try{if(navigator.share)await navigator.share({title:'Wyzwanie w Parkurze Sandry',url:url.href});else await navigator.clipboard.writeText(url.href);}
+        catch{}editorRefresh('Link do Twojej trasy jest gotowy.');
+    };
+    const duel=parseDuel(new URLSearchParams(location.search).get('wyzwanie'));
+    if(duel){
+        const btn=document.createElement('button');btn.className='primary';btn.textContent='Przyjmij wyzwanie · '+duel.rows.length+' przeszkód';
+        el('play').before(btn);btn.onclick=()=>playDuel(duel);
+    }
+}
+
 let challenge = null;
 function challengeTick(dt) {
     if (!challenge || ride.over) return;
     ride.time += dt;
+    if(ride.wasBacking){challenge.previous={x:ride.x,z:ride.z};return;}
+    if (ride.course.trail && Math.max(Math.abs(ride.x),Math.abs(ride.z))>210 && !ride.edgeWarned) {
+        showNotice('Skraj lasu. Zawróć w stronę strzałki.',4);ride.edgeWarned=true;
+    }
+    if (Math.max(Math.abs(ride.x),Math.abs(ride.z))<198) ride.edgeWarned=false;
+    if (ride.samples && (!ride.samples.length || ride.time-ride.samples.at(-1)[0]>=.5) && ride.samples.length<14400)
+        ride.samples.push([+ride.time.toFixed(2),+ride.x.toFixed(2),+ride.z.toFixed(2),+ride.a.toFixed(2),+ride.speed.toFixed(2),+ride.y.toFixed(2)]);
+    if (ride.previous?.samples?.length && el('ghost').checked) {
+        const samples=ride.previous.samples;
+        let i=ride.ghostIndex || 0;
+        while(i+1<samples.length && samples[i+1][0]<=ride.time)i++;
+        ride.ghostIndex=i;
+        const a=samples[i], b=samples[i+1] || a;
+        const t=clamp((ride.time-a[0])/(b[0]-a[0] || 1),0,1), yaw=b[3]-a[3];
+        ride.ghostPose=ride.time<=ride.previous.time?[ride.time,a[1]+(b[1]-a[1])*t,a[2]+(b[2]-a[2])*t,
+            a[3]+Math.atan2(Math.sin(yaw),Math.cos(yaw))*t,a[4],(a[5] || 0)+((b[5] || 0)-(a[5] || 0))*t]:null;
+    }
     const [x, z] = challenge.points[challenge.index];
-    if (Math.hypot(ride.x - x, ride.z - z) > 2.8) return;
+    if(ride.course.valley){
+        const gate={x,z,a:valley.gates[challenge.index].angle};
+        const previous=challenge.previous || ride.course.start;
+        challenge.previous={x:ride.x,z:ride.z};
+        if(!crossing(local(previous,gate),local(ride,gate),0,6.4))return;
+    } else if (Math.hypot(ride.x - x, ride.z - z) > 2.8) return;
     if (ride.course.valley) {
-        const required = {2:'log',7:'ditch'}[challenge.index];
+        const required = valley.gates[challenge.index].id;
         if (required && !ride.clearedNatural.has(required)) {
             if (hintTime <= 0) showNotice('Wróć przed przeszkodę i przeskocz ją czysto.');
             return;
         }
     }
+    if (club?.type==='tri' && club.phase===0) {
+        const target=challenge.index===challenge.points.length-1?0:1;
+        if (ride.gait!==target || (!target && ride.speed>.15)) {
+            if(ride.gait>target+1 && challenge.faultAt!==challenge.index){
+                ride.penalties+=1;challenge.faultAt=challenge.index;
+                showNotice('Za szybki chód · 1 pkt karny');
+            }
+            return;
+        }
+    }
+    if (ride.course.valley && challenge.index===valley.fordIndex && !club && ride.gait>2){if(hintTime<=0)showNotice('Przejazd przez bród. Zwolnij do kłusa lub stępa.');return;}
+    if (challenge.title==='Spacer z kucykiem' && ride.gait>1) return;
+    let split='';
+    if(ride.splits){
+        const old=ride.previous?.splits?.[challenge.index];
+        if(Number.isFinite(old)) split=' · '+(ride.time>=old?'+':'−')+Math.abs(ride.time-old).toFixed(1)+' s';
+        ride.splits.push(ride.time);
+        if(challenge.index===valley.fordIndex) window.dispatchEvent(new CustomEvent('parkur:ford',{detail:{horse:ride.horse.name}}));
+    }
+    if(ride.course.valley && challenge.index===valley.fordIndex-1 && !club)
+        split+=ride.fords?' · Koń pamięta ten bród.':(ride.temperament==='energiczny'?' · Koń przyspiesza na widok wody. Skróć tempo.':ride.temperament==='odważny'?' · Koń pewnie podchodzi do wody.':' · Pierwszy bród. Poprowadź konia spokojnie.');
     challenge.index++;
     if (challenge.index === challenge.points.length) ride.stage = 'finished';
-    else showNotice('Punkt ' + challenge.index + ' z ' + challenge.points.length + ' zaliczony');
+    else showNotice('Punkt ' + challenge.index + ' z ' + challenge.points.length + ' zaliczony'+split);
 }
 function showGuides() {
     return routeToggle.checked && (!ride.realistic || ride.warmup);
@@ -5284,9 +5531,12 @@ function start(purpose = 'main') {
     ridePurpose = purpose;
     nextCoachAt = 0;
     const mode = ['valley','trail', 'pony'].find(id => el(id + '-mode').getAttribute('aria-pressed') === 'true');
-    const route = mode && purpose === 'main' && !competition ? challengeRoutes[mode] : null;
+    let route = mode && purpose === 'main' && !competition ? challengeRoutes[mode] : null;
+    if (mode==='trail' && route && el('itinerary').value!=='classic')
+        route={title:el('itinerary').value==='escort'?'Spacer z kucykiem':'Przez polanę',points:meadowLoop};
+    if (club?.type==='tri' && club.phase===0) route={title:'Trójbój · ujeżdżenie',points:[[0,23],[8,14],[0,6],[-8,14],[0,23],[0,12]]};
     challenge = route ? { ...route, index: 0 } : null;
-    activeLesson = !competition && !challenge ? lessonIndex() : -1;
+    activeLesson = !club && !competition && !challenge ? lessonIndex() : -1;
     lessonProgress = [
         0,
         0
@@ -5324,33 +5574,44 @@ function start(purpose = 'main') {
         } catch  {}
     }
     activeCupRound = cupMode && purpose === 'main' ? cupHistory.length : -1;
-    const event = challenge ? { ...practiceCourse([]), title: challenge.title, start: gate(0, 35), checkpoints: challenge.points, trail: mode === 'trail', surface: ground() } :
+    const event = club && !challenge ? {} : challenge ? { ...practiceCourse([]), title: challenge.title, start: gate(0, 35), checkpoints: challenge.points, trail: mode === 'trail', surface: ground() } :
         purpose === 'warmup' ? warmupCourse(horses[horseIndex], ground()) : purpose === 'jump-off' ? jumpOffCourse : selectedCourse(layouts[courseIndex]);
+    if (club && !challenge) Object.assign(event,clubCourse());
     if (challenge && mode === 'valley') {
         event.trail = event.valley = true;
         const [[x,z],[nx,nz]] = valley.route;
         event.start = gate(x,z,Math.atan2(nx-x,z-nz));
-        event.obstacles = [valleyObstacle('vertical','log','1',5,6,.5),valleyObstacle('water','ditch','2',10,11,.5)];
+        event.obstacles = valley.gates.filter(g=>g.jump).map((g,i)=>({
+            ...obstacle(g.kind==='log'?'vertical':'water',String(i+1),...g.jump,g.angle),
+            natural:g.id,terrainKind:g.kind,height:60
+        }));
     }
     if (purpose === 'main') {
         baseRound = null;
         jumpOffCourse = event.jumpOff;
     }
-    ride = new Ride(horses[horseIndex], competition ? courseIndex : -1, {
+    ride = new Ride(club?.type === "duel" ? horses[club.horse] : club?.type === "week" ? horses[0] : horses[horseIndex], competition ? courseIndex : -1, {
         event,
-        warmup: purpose === 'warmup' || !competition,
-        official: competition && purpose !== 'warmup',
-        realistic: drivingSimulation() || activeLesson >= 0
+        warmup: purpose === 'warmup' || (!competition && (!club || !!challenge)),
+        official: (!!club && !challenge || competition) && purpose !== 'warmup',
+        realistic: club ? (club.sim ?? true) : drivingSimulation() || activeLesson >= 0
     });
     const format = activeCupRound >= 0 ? 'cup' : purpose === 'jump-off' ? 'final' : chosenFormat();
     const track = challenge ? mode : competition && purpose !== 'warmup'
         ? ['arena',activeCupRound >= 0 ? activeCupRound : format === 'special' ? 0 : courseIndex,
            event.obstacles.find(ob=>ob.height)?.height || height,event.layout ?? 0,format].join('-') : null;
-    ride.rankRun = beginRank(track && [track,ride.realistic?'sim':'assist',event.surface||ground()].join(':'));
+    const rankedTrack=club?.type==='duel'?club.board:club?.type==='week'?'week-'+club.date+'-'+club.height:
+        !club && !(mode==='trail' && el('itinerary').value!=='classic') && (track==='valley'?valley.board:track);
+    ride.rankRun=beginRank(rankedTrack && [rankedTrack,ride.realistic?'sim':'assist',event.surface||ground()].join(':'));
     const preparation = { horse: ride.horse.name, readiness: 1, jumpConfidence: 1 };
     window.dispatchEvent(new CustomEvent('parkur:start', { detail: preparation }));
-    ride.readiness = preparation.readiness;
-    ride.jumpConfidence = preparation.jumpConfidence;
+    ride.readiness = club ? 1 : preparation.readiness;
+    ride.jumpConfidence = club ? 1 : preparation.jumpConfidence;
+    if (ride.course.valley && !club) {
+        ride.ghostKey='parkur-valley-hills-best-'+horseIndex+'-'+ride.realistic+'-'+event.surface;
+        try { ride.previous=JSON.parse(localStorage.getItem(ride.ghostKey)); } catch {}
+        ride.samples=[];ride.splits=[];ride.fords=preparation.fords || 0;ride.temperament=preparation.temperament;
+    }
     recordPose(true);
     document.querySelectorAll('.contest-only').forEach((cell)=>{
         cell.hidden = ride.warmup && !challenge;
@@ -5380,7 +5641,12 @@ function updateHud() {
         const node = el(id);
         if (node.textContent !== value) node.textContent = value;
     };
-    write('gait', gaits[ride.gait] + (ride.speed > 0.1 ? ' · ' + (ride.speed * 3.6).toFixed(1).replace('.', ',') + ' km/h' : ''));
+    const slowButton=el('gait-down');
+    const canBack=ride.gait===0 && ride.speed===0;
+    write('gait-down',canBack?'Cofnij':'Chód −');
+    slowButton.disabled=canBack && (ride.backRemaining>0 || ride.backBudget<.05);
+    slowButton.setAttribute('aria-label',canBack?'Cofnij konia o krok':'Zwolnij chód');
+    write('gait', (ride.backRemaining>0?'Cofanie':gaits[ride.gait]) + (ride.speed > 0.1 ? ' · ' + (ride.speed * 3.6).toFixed(1).replace('.', ',') + ' km/h' : ''));
     el('speed-meter').value = ride.speed * 3.6;
     write('pace', ride.gait ? ride.pacePerMinute + ' m/min · ' + tempos[ride.tempo].toLowerCase() + (ride.strideLength ? ' · foula ' + ride.strideLength.toFixed(1).replace('.', ',') + ' m' : '') : '');
     const next = ride.next;
@@ -5402,7 +5668,7 @@ function updateHud() {
     el('time').classList.toggle('over-time', ride.timeFaults > 0);
     write('penalty', ride.totalPenalties + ' pkt');
     if (challenge) {
-        write('next', Math.min(challenge.index + 1, challenge.points.length) + ' / ' + challenge.points.length + ' · ' + (ride.course.valley ? valley.stopNames[Math.min(challenge.index,challenge.points.length-1)] : 'punkt trasy'));
+        write('next', Math.min(challenge.index + 1, challenge.points.length) + ' / ' + challenge.points.length + ' · ' + (ride.course.valley ? valley.stopNames[Math.min(challenge.index,challenge.points.length-1)] : challenge.title==='Spacer z kucykiem'?'prowadź stępem':club?.type==='tri' && club.phase===0?(challenge.index===valley.fordIndex?'zatrzymanie':'koło stępem'):'punkt trasy'));
         write('clock-label', 'CZAS');
     }
     el('balance').hidden = !ride.realistic || ride.gait < 2;
@@ -5411,15 +5677,17 @@ function updateHud() {
 function updateMap() {
     const wrap = el('ride-map-wrap');
     wrap.hidden = view !== 'ride' || !showMap;
-    if (!wrap.hidden && ride.course.valley) {
-        const ctx=map.getContext('2d'), scale=Math.min(map.width,map.height)/205;
+    if (!wrap.hidden && ride.course.trail) {
+        const span=Math.max(110,Math.abs(ride.x)+12,Math.abs(ride.z)+12, ...(challenge?.points || []).flat().map(n=>Math.abs(n)+10));
+        const ctx=map.getContext('2d'), scale=Math.min(map.width,map.height)/(2*span);
         ctx.save();ctx.fillStyle='#596f48';ctx.fillRect(0,0,map.width,map.height);
         ctx.translate(map.width/2,map.height/2);ctx.scale(scale,scale);
-        valley.paintRiver(ctx);ctx.beginPath();
-        valley.route.forEach(([x,z],i)=>i?ctx.lineTo(x,z):ctx.moveTo(x,z));
+        if(ride.course.valley) valley.paintRiver(ctx);ctx.beginPath();
+        (ride.course.valley ? valley.route : challenge?.points || trailPath).forEach(([x,z],i)=>i?ctx.lineTo(x,z):ctx.moveTo(x,z));
         ctx.strokeStyle='#e8c783';ctx.lineWidth=2;ctx.stroke();
         const dot=(x,z,color)=>{ctx.beginPath();ctx.arc(x,z,3,0,2*Math.PI);ctx.fillStyle=color;ctx.fill();};
         if(challenge && !ride.over) dot(...challenge.points[challenge.index],'#ffce3d');
+        if (ride.ghostPose) dot(ride.ghostPose[1],ride.ghostPose[2],'#8cedff');
         dot(ride.x,ride.z,'white');ctx.restore();return;
     }
     if (!wrap.hidden) drawMap(map, ride.course, {
@@ -5435,6 +5703,7 @@ el('ride-exit').onclick = () => {
     else if(view === 'replay') {closeReplay();toMenu();}
 };
 function toMenu() {
+    club = null;
     challenge = null;
     ridePurpose = 'main';
     el('walk-panel').hidden = true;
@@ -5482,6 +5751,9 @@ function panel(isResult) {
     if (isResult) {
         const finish = ride.stage === 'finished';
         const time = ride.time, penalties = ride.totalPenalties;
+        if(finish && !club && ride.samples?.length && (!ride.previous || time<ride.previous.time)){
+            try{localStorage.setItem(ride.ghostKey,JSON.stringify({time,samples:ride.samples,splits:ride.splits}));}catch{}
+        }
         if (finish) endRank(ride.rankRun,time,penalties);
         window.dispatchEvent(new CustomEvent('parkur:finish',{detail:{horse:ride.horse.name,finished:finish,time,penalties,competition:!ride.warmup,course:ride.course.title,height:ride.course.obstacles[0]?.height||height}}));
         recordPose(true);
@@ -5490,7 +5762,7 @@ function panel(isResult) {
             penalties
         };
         const key = resultKey(ride.course.layout ?? 0), previous = records[key];
-        const best = !challenge && !isCup && finish && (!previous || penalties < previous.penalties || penalties === previous.penalties && time < previous.time);
+        const best = !club && !challenge && !isCup && finish && (!previous || penalties < previous.penalties || penalties === previous.penalties && time < previous.time);
         const cupScore = {
             time,
             penalties
@@ -5512,7 +5784,7 @@ function panel(isResult) {
         el('result-player').textContent = activePlayerName + ' · ' + ride.horse.name;
         el('panel-title').textContent = finish ? 'Parkur ukończony' : ride.stage === 'not-qualified' ? 'Bez awansu do fazy II' : 'Eliminacja';
         el('panel-detail').textContent = finish ? (isCup ? cupEvents[activeCupRound].height : ride.course.obstacles[0]?.height ?? height) + ' cm' : ride.stage === 'not-qualified' ? 'Punkty karne w pierwszej fazie kończą przejazd na pierwszej mecie.' : ride.lastFault + '.';
-        el('result-time').textContent = timeText(time) + ' / ' + timeText(ride.allowed);
+        el('result-time').textContent = timeText(time) + (ride.allowed ? ' / ' + timeText(ride.allowed) : '');
         el('result-penalty').textContent = penalties + ' pkt' + (ride.timeFaults ? ' · ' + ride.timeFaults + ' za czas' : '');
         if (challenge) {
             el('panel-title').textContent = 'Trasa ukończona';
@@ -5532,9 +5804,10 @@ function panel(isResult) {
         announce(activePlayerName + '. ' + outcome + ' Czas w sekundach: ' + spokenTime + '. ' + (penalties === 0 ? 'Bez punktów karnych.' : 'Punkty karne: ' + penalties + '.'));
     } else {
         el('panel-title').textContent = 'Pauza';
-        el('panel-detail').textContent = touchDevice ? 'Przytrzymaj strzałkę, żeby skręcać. Drugim kciukiem zmień chód i naciśnij Skok.' : 'W / S lub ↑ / ↓ — chód · A / D lub ← / → — skręt · Q / E — tempo · spacja — skok · C — kamera · M — mapa';
+        el('panel-detail').textContent = touchDevice ? 'Przytrzymaj strzałkę, żeby skręcać. Po zatrzymaniu dotknij Cofnij, aby zrobić krok w tył.' : 'W / S lub ↑ / ↓ — chód · S lub ↓ ze stójki — krok w tył · A / D lub ← / → — skręt · Q / E — tempo · spacja — skok · C — kamera · M — mapa';
         primary.textContent = 'Wróć do jazdy';
     }
+    clubPanel(isResult);
     primary.focus({
         preventScroll: true
     });
@@ -5608,7 +5881,7 @@ function drawReplay(dt = 0) {
     const mix = next.at === base.at ? 0 : (replayAt - base.at) / (next.at - base.at);
     for (const [i, key] of replayFields.entries()){
         const delta = next.pose[i] - base.pose[i];
-        replayRide[key] = key === 'gait' || key === 'tempo' || key === 'lead' ? base.pose[i] : key === 'rhythm' ? (base.pose[i] + (delta + 1) % 1 * mix) % 1 : base.pose[i] + delta * mix;
+        replayRide[key] = key === 'gait' || key === 'tempo' || key === 'lead' ? base.pose[i] : key === 'rhythm' ? (1 + base.pose[i] + (base.pose[replayFields.indexOf('backRemaining')]>0 ? -((1-delta)%1) : (delta+1)%1)*mix) % 1 : base.pose[i] + delta * mix;
     }
     replayRide.flight = base.flight;
     positionReplayRails(replayAt);
@@ -6320,6 +6593,7 @@ function frame(stamp) {
     requestAnimationFrame(frame);
 }
 init();
+configureClub();
 
 
 if ('serviceWorker' in navigator) {
